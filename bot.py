@@ -89,14 +89,32 @@ def fetch_candidates(auth):
         except Exception:
             return None
 
+    # Only symbols the venue currently accepts opening orders on
+    # (close_only / proposed-resolution contracts reject buys).
+    tradable, cursor = set(), ""
+    while True:
+        page = http_json("/v1/instruments?asset_class=prediction"
+                         "&resolution_status=open&limit=500"
+                         + (f"&cursor={cursor}" if cursor else ""), auth=auth)
+        for item in page.get("items") or []:
+            if item.get("tradable") and not item.get("close_only"):
+                tradable.add(item["symbol"])
+        if not page.get("has_more"):
+            break
+        cursor = page.get("next_cursor") or ""
+        if not cursor:
+            break
+
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         rows = [r for r in pool.map(enrich, assets) if r]
     for r in rows:
+        r["tradable_symbols"] = [s for s in r.get("symbols") or [] if s in tradable]
+    for r in rows:
         r["side"] = "YES" if r["yes"] >= 0.5 else "NO"
         r["fav"] = max(r["yes"], 1.0 - r["yes"])
-        r["symbol"] = next((s for s in r.get("symbols") or []
+        r["symbol"] = next((s for s in r.get("tradable_symbols") or []
                             if f"_{r['side']}." in s), None)
-    return [r for r in rows if r["symbol"]]
+    return rows
 
 
 def held_side_price(row, symbol):
@@ -132,10 +150,16 @@ def main():
         order = {"client_order_id": f"mf1.{COMMIT8}.{state['n']}", **order}
         print("ORDER", json.dumps(order))
         if dry:
-            return
-        resp = http_json("/v1/orders", payload=order, auth=auth)
+            return True
+        try:
+            resp = http_json("/v1/orders", payload=order, auth=auth)
+        except Exception as exc:  # a refused order is not a fill; keep going
+            print("REJECTED", str(exc)[:300])
+            STATE.write_text(json.dumps(state))
+            return False
         print("ACCEPTED", json.dumps(resp)[:300])
         STATE.write_text(json.dumps(state))
+        return True
 
     # Exits first: flatten, take-profit, stop-loss.
     for symbol, qty in list(positions.items()):
@@ -160,6 +184,8 @@ def main():
 
     # Entries: near-resolution favorites first, then far-dated liquid ones.
     def eligible(r):
+        if not r["symbol"]:
+            return False
         if not (FAV_MIN <= r["fav"] <= FAV_MAX):
             return False
         if r["ask"] - r["bid"] > MAX_SPREAD or r["liquidity"] < MIN_LIQUIDITY:
@@ -210,9 +236,10 @@ def main():
             continue
         print(f"BUY {r['symbol']} fav={r['fav']:.3f} liq={r['liquidity']:.0f} "
               f"ends={r['ends_at']} notional=${target_usd:.0f} | {r['name'][:70]}")
-        place({"symbol": r["symbol"], "asset_class": "prediction", "side": "buy",
-               "type": "market", "notional": f"{target_usd:.2f}",
-               "time_in_force": "gtc"})
+        if not place({"symbol": r["symbol"], "asset_class": "prediction", "side": "buy",
+                      "type": "market", "notional": f"{target_usd:.2f}",
+                      "time_in_force": "gtc"}):
+            continue
         positions[r["symbol"]] = target_usd / r["fav"]
         picked_themes.append(theme(r["slug"]))
         held_value += target_usd
